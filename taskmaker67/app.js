@@ -184,10 +184,14 @@ const archiveEmptyBackBtn = document.getElementById('archive-empty-back-btn');
 
   async function listTaskImages(taskId, userId) {
     const folder = `${userId}/${taskId}`;
-    const { data, error } = await supabaseClient.storage
-      .from(TASK_IMAGE_BUCKET).list(folder, { limit: 100 });
-    if (error) throw error;
-    return (data || []).filter(item => item.id).map(item => `${folder}/${item.name}`);
+    const paths = [];
+    for (let offset = 0; ; offset += 100) {
+      const { data, error } = await supabaseClient.storage
+        .from(TASK_IMAGE_BUCKET).list(folder, { limit: 100, offset, sortBy: { column: 'name', order: 'asc' } });
+      if (error) throw error;
+      paths.push(...(data || []).filter(item => item.id).map(item => `${folder}/${item.name}`));
+      if (!data || data.length < 100) return paths;
+    }
   }
 
   async function signedTaskImages(taskId, userId) {
@@ -603,6 +607,7 @@ if (appearanceScreen) {
     if (privacyDialog.open) privacyDialog.close();
     sessionVersion++;
     currentUser = null;
+    applyAccountMode();
     document.getElementById('fc-shared-list').replaceChildren();
     document.getElementById('fc-status').textContent = '';
     document.getElementById('fc-code').value = '';
@@ -656,6 +661,7 @@ if (archiveScreen) {
 
     navBar.classList.remove('hidden');
     appScreen.classList.remove('hidden');
+    applyAccountMode();
     loadOrganizationPreferences();
     fcRefresh();
     fcStaff();
@@ -1808,6 +1814,22 @@ function openEditTaskModal(task) {
     taskBusy = true;
 
     try {
+      const owned = await supabaseClient.from('tasks').select('id').eq('id', task.id).eq('user_id', userId).single();
+      if (owned.error || !owned.data) throw new Error('Task ownership could not be confirmed.');
+      const shared = await supabaseClient.from('Shared_tasks').select('id').eq('task_id', task.id).eq('owner_id', userId).limit(1);
+      if (shared.error) throw shared.error;
+      if (shared.data.length) throw new Error('Shared tasks require separate cleanup before deletion.');
+      const paths = await listTaskImages(task.id, userId);
+      for (let i = 0; i < paths.length; i += 100) {
+        if (!isCurrentSession(userId, version)) return;
+        const batch = paths.slice(i, i + 100);
+        const removed = await supabaseClient.storage.from(TASK_IMAGE_BUCKET).remove(batch);
+        if (removed.error || !removed.data || removed.data.length !== batch.length) throw new Error('Image cleanup incomplete. Please retry before deleting the task.');
+      }
+      if (!isCurrentSession(userId, version)) return;
+      if ((await listTaskImages(task.id, userId)).length) throw new Error('Images remain. Please retry.');
+      if (!isCurrentSession(userId, version)) return;
+
       const { data, error } = await supabaseClient
         .from('tasks')
         .delete()
@@ -2972,7 +2994,7 @@ function openEditTaskModal(task) {
       try {
         localStorage.removeItem(`focuscraft-organization-${userId}`);
         localStorage.removeItem('focuscraft-appearance-v1');
-        localStorage.removeItem('fc-color-mode');
+        localStorage.removeItem(`fc-color-mode-${userId}`);
       } catch (_) {}
       // Do not sign out a different account if the session changed.
       if (currentUser && currentUser.id !== userId) return;
@@ -3604,22 +3626,22 @@ function openEditTaskModal(task) {
   renderTasks();
   refreshIcons();
 
+  // Account-specific mode on this browser.
+  function applyAccountMode() {
+    const toggle = document.getElementById('fc-mode-toggle');
+    let dark = false;
+    try { dark = localStorage.getItem(currentUser ? `fc-color-mode-${currentUser.id}` : 'fc-color-mode-guest') === 'dark'; } catch (_) {}
+    document.documentElement.dataset.fcMode = dark ? 'dark' : 'light';
+    if (toggle) {
+      toggle.textContent = dark ? '☀️' : '🌙';
+      toggle.setAttribute('aria-pressed', String(dark));
+      toggle.title = dark ? 'Switch to light mode' : 'Switch to dark mode';
+    }
+  }
+  document.getElementById('fc-mode-toggle')?.addEventListener('click', () => {
+    const dark = document.documentElement.dataset.fcMode !== 'dark';
+    try { localStorage.setItem(currentUser ? `fc-color-mode-${currentUser.id}` : 'fc-color-mode-guest', dark ? 'dark' : 'light'); } catch (_) {}
+    applyAccountMode();
+  });
+  applyAccountMode();
 });
-// Independent appearance toggle; does not change account or moderation logic.
- document.addEventListener('DOMContentLoaded', () => {
-   const toggle = document.getElementById('fc-mode-toggle');
-   if (!toggle) return;
-   const root = document.documentElement;
-   function updateMode(dark) {
-     root.dataset.fcMode = dark ? 'dark' : 'light';
-     toggle.textContent = dark ? '☀️' : '🌙';
-     toggle.setAttribute('aria-pressed', String(dark));
-     toggle.title = dark ? 'Switch to light mode' : 'Switch to dark mode';
-   }
-   updateMode(root.dataset.fcMode === 'dark');
-   toggle.addEventListener('click', () => {
-     const dark = root.dataset.fcMode !== 'dark';
-     updateMode(dark);
-     try { localStorage.setItem('fc-color-mode', dark ? 'dark' : 'light'); } catch (_) {}
-   });
- });
