@@ -599,6 +599,8 @@ if (appearanceScreen) {
   }
 
   function showSignedOut() {
+    privacyPending = null;
+    if (privacyDialog.open) privacyDialog.close();
     sessionVersion++;
     currentUser = null;
     document.getElementById('fc-shared-list').replaceChildren();
@@ -659,6 +661,53 @@ if (archiveScreen) {
     fcStaff();
 
     refreshIcons();
+  }
+
+  // Privacy acknowledgement is account-specific and versioned.
+  const privacyDialog = document.getElementById('fc-privacy-dialog');
+  const privacyCheck = document.getElementById('fc-privacy-check');
+  const privacyContinue = document.getElementById('fc-privacy-continue');
+  const privacyError = document.getElementById('fc-privacy-error');
+  const privacyVersion = '2026-11-28-v2';
+  let privacyPending = null;
+  privacyDialog.addEventListener('cancel', e => e.preventDefault());
+  privacyCheck.addEventListener('change', () => { privacyContinue.disabled = !privacyCheck.checked; });
+  document.getElementById('fc-privacy-signout').addEventListener('click', async () => {
+    const {error} = await supabaseClient.auth.signOut();
+    if (error) privacyError.textContent = 'Could not sign out. Please try again.';
+  });
+  privacyContinue.addEventListener('click', async () => {
+    const pending = privacyPending;
+    if (!pending || !privacyCheck.checked || !isCurrentSession(pending.user.id, pending.version)) return;
+    privacyContinue.disabled = true;
+    privacyCheck.disabled = true;
+    privacyError.textContent = 'Saving acknowledgement…';
+    try {
+      const {error} = await supabaseClient.from('privacy_acknowledgements').upsert({user_id: pending.user.id, policy_version: privacyVersion}, {onConflict:'user_id,policy_version',ignoreDuplicates:true});
+      if (error) throw error;
+      if (!isCurrentSession(pending.user.id, pending.version)) return;
+      privacyPending = null;
+      privacyDialog.close();
+      await loadUser(pending.user, pending.version);
+    } catch (error) {
+      if (isCurrentSession(pending.user.id, pending.version)) privacyError.textContent = 'Could not finish loading. Please try again.';
+    } finally {
+      privacyCheck.disabled = false;
+      privacyContinue.disabled = !privacyCheck.checked;
+    }
+  });
+  async function checkPrivacy(user, version) {
+    const {data, error} = await supabaseClient.from('privacy_acknowledgements').select('user_id').eq('user_id',user.id).eq('policy_version',privacyVersion).maybeSingle();
+    if (!isCurrentSession(user.id,version) || isPasswordRecovery) return false;
+    if (!error && data) return true;
+    hideAllScreens();
+    privacyPending = {user,version};
+    privacyCheck.checked = false;
+    privacyCheck.disabled = false;
+    privacyContinue.disabled = true;
+    privacyError.textContent = error ? 'Could not check your acknowledgement. Try continuing or sign out and retry.' : '';
+    if (!privacyDialog.open) privacyDialog.showModal();
+    return false;
   }
 
   // ---------- Supabase auth events ----------
@@ -730,6 +779,7 @@ if (archiveScreen) {
   // ============================================================
 
   async function loadUser(user, version) {
+    if (!(await checkPrivacy(user, version))) return;
     const { data: profile, error } =
       await supabaseClient
         .from('profiles')
@@ -2896,6 +2946,47 @@ function openEditTaskModal(task) {
   // ============================================================
   // STEP 7 - ACCOUNT SECURITY
   // ============================================================
+
+  const deleteDataBtn = document.getElementById('delete-my-data-btn');
+  let deletionInProgress = false;
+  if (deleteDataBtn) deleteDataBtn.addEventListener('click', async () => {
+    if (!currentUser || deletionInProgress) return;
+    const userId = currentUser.id;
+    const confirmation = window.prompt('Permanently delete your FocusCraft account, tasks, uploads and owned shared conversations? This cannot be undone. Type DELETE MY DATA to confirm.');
+    if (confirmation !== 'DELETE MY DATA') return;
+    deletionInProgress = true;
+    deleteDataBtn.disabled = true;
+    deleteDataBtn.textContent = 'Deleting your data…';
+    setAlert(securityAlert, 'Deleting your data. Please keep this page open.');
+    try {
+      const { data: { session }, error: sessionError } = await supabaseClient.auth.getSession();
+      if (sessionError || !session || session.user.id !== userId) throw new Error('Please sign in again.');
+      const { data, error } = await supabaseClient.functions.invoke('delete-my-data', {
+        headers: { Authorization: `Bearer ${session.access_token}` },
+        body: { confirmation }
+      });
+      if (error || data?.success !== true) {
+        const status = error?.context?.status;
+        throw new Error(status === 403 ? 'Administrator accounts require owner-assisted deletion.' : 'Deletion could not be confirmed. Some data may already be removed. Retry or contact the app owner.');
+      }
+      try {
+        localStorage.removeItem(`focuscraft-organization-${userId}`);
+        localStorage.removeItem('focuscraft-appearance-v1');
+        localStorage.removeItem('fc-color-mode');
+      } catch (_) {}
+      // Do not sign out a different account if the session changed.
+      if (currentUser && currentUser.id !== userId) return;
+      const { error: logoutError } = await supabaseClient.auth.signOut({ scope: 'local' });
+      showSignedOut();
+      showAlert(logoutError ? 'Account deleted. Please clear this site’s browser data to remove the remaining local session.' : 'Your FocusCraft account and data have been deleted.');
+    } catch (error) {
+      setAlert(securityAlert, error.message || 'Deletion could not be confirmed.', 'error');
+    } finally {
+      deletionInProgress = false;
+      deleteDataBtn.disabled = false;
+      deleteDataBtn.textContent = 'Delete my data';
+    }
+  });
 
   function showSecurityScreen() {
     fcCloseViews();
